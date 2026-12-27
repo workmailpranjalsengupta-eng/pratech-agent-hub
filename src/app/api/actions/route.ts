@@ -12,6 +12,7 @@ import {
   deleteApproval,
   deleteLead,
   runAgent,
+  runLeadEnrichment,
   runLeadResearch,
   runDueAgents,
   sendApproval,
@@ -29,6 +30,8 @@ async function handleAction(body: Record<string, unknown>) {
   switch (type) {
     case "leads.research":
       return runLeadResearch((body.criteria || {}) as Record<string, unknown>);
+    case "leads.enrich":
+      return runLeadEnrichment((body || {}) as Record<string, unknown>);
     case "leads.add":
       return addLead((body.lead || {}) as Record<string, unknown>);
     case "leads.update":

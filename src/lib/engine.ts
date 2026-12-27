@@ -1,6 +1,6 @@
 import { logActivity, readDb, updateDb } from "./db";
 import { AGENT_KEYS, AGENT_META } from "./agents";
-import { DEFAULT_SEARCH, findCategory, findCity } from "./catalog";
+import { DEFAULT_SEARCH, findCategory, findCountry, regionForCountry } from "./catalog";
 import type {
   AgentKey,
   Approval,
@@ -21,7 +21,7 @@ import { daysUntil, formatDate, formatMoney, nowIso, truncate, uid } from "./for
 import { buildContentDraft, buildOutreachDraft } from "./marketing";
 import { buildSiteDraft, type SiteBrief } from "./site-builder";
 import { emailConfigured, sendEmail } from "./ai";
-import { researchLeads } from "./leads";
+import { enrichLeads, researchLeads } from "./leads";
 
 const SIGNATURE = `Best regards,
 Pranjal Sengupta
@@ -47,13 +47,16 @@ function leadKey(business: string, city: string): string {
 }
 
 export function normalizeCriteria(input: Record<string, unknown>): LeadSearch {
-  const city = findCity(String(input.city || ""));
-  if (!city) throw new Error("Select a supported city from the list.");
+  const country = String(input.country || "").trim();
+  const countryConfig = findCountry(country);
+  if (!countryConfig) throw new Error("Select a supported country from the list.");
+  const city = String(input.city || "").trim();
+  if (city.length < 2) throw new Error("Enter a city name.");
   const category = findCategory(String(input.category || ""));
   if (!category) throw new Error("Select a supported business category.");
   const rawLimit = Number(input.limit);
-  const limit = Math.min(10, Math.max(1, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 5));
-  return { city: city.name, category: category.id, region: city.region, limit };
+  const limit = Math.min(25, Math.max(1, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 5));
+  return { country: countryConfig.name, city, category: category.id, region: regionForCountry(countryConfig.name), limit };
 }
 
 export async function runLeadResearch(input: Record<string, unknown>) {
@@ -74,12 +77,36 @@ export async function runLeadResearch(input: Record<string, unknown>) {
     touchAgent(db, "leads");
     const message =
       added > 0
-        ? `Found ${added} new lead${added === 1 ? "" : "s"} in ${criteria.city}.`
+        ? `Found ${added} new lead${added === 1 ? "" : "s"} in ${criteria.city}, ${criteria.country}.`
         : found.warning || `No new leads in ${criteria.city} this time.`;
     logActivity(db, "leads", message, added > 0 ? "ok" : "info");
     return { added, message };
   });
-  return { ...result, found: found.leads.length, warning: found.warning };
+  return { ...result, found: found.leads.length, warning: found.warning, stats: found.stats };
+}
+
+export async function runLeadEnrichment(input: Record<string, unknown>) {
+  const leadIds = Array.isArray(input.leadIds) ? input.leadIds.map(String) : [];
+  const before = await readDb();
+  const targets = leadIds.length ? before.leads.filter((lead) => leadIds.includes(lead.id)) : before.leads;
+  const { leads: enrichedLeads, enriched } = await enrichLeads(targets);
+  const enrichedMap = new Map(enrichedLeads.map((lead) => [lead.id, lead]));
+  await updateDb((db) => {
+    let updated = 0;
+    for (const lead of db.leads) {
+      const next = enrichedMap.get(lead.id);
+      if (next && next.email && next.email !== lead.email) {
+        lead.email = next.email;
+        lead.emailSource = next.emailSource;
+        if (next.score !== undefined) lead.score = next.score;
+        updated += 1;
+      }
+    }
+    if (updated > 0) {
+      logActivity(db, "leads", `Found public emails for ${updated} lead${updated === 1 ? "" : "s"}.`, "ok");
+    }
+  });
+  return { enriched, message: enriched > 0 ? `Found ${enriched} public email${enriched === 1 ? "" : "s"}.` : "No new public emails were found." };
 }
 
 export async function addLead(input: Record<string, unknown>) {

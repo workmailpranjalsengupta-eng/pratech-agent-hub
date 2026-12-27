@@ -9,11 +9,13 @@ export type ActionResponse = {
 
 export async function callAction<T extends ActionResponse = ActionResponse>(
   body: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<T> {
   const res = await fetch("/api/actions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
   const data = (await res.json().catch(() => ({}))) as T;
   if (!res.ok || data.error) {

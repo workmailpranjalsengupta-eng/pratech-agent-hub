@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ExternalLink,
@@ -13,11 +13,12 @@ import {
   Radar,
   Search,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
 import type { DB, Lead, LeadStatus, Region, RuntimeFlags } from "@/lib/types";
-import { CATEGORIES, cityNamesForRegion } from "@/lib/catalog";
+import { CATEGORIES, citiesForCountry, countryNames, regionForCountry } from "@/lib/catalog";
 import { callAction, fetchState } from "@/lib/client";
 import { formatDate } from "@/lib/format";
 import {
@@ -40,6 +41,7 @@ type AddForm = {
   category: string;
   city: string;
   region: Region;
+  country: string;
   website: string;
   email: string;
   phone: string;
@@ -51,6 +53,7 @@ const EMPTY_ADD: AddForm = {
   category: "",
   city: "",
   region: "india",
+  country: "India",
   website: "",
   email: "",
   phone: "",
@@ -73,6 +76,8 @@ function hostOf(url: string): string {
   }
 }
 
+const OTHER_CITY = "__other__";
+
 export default function LeadsClient({
   initialDb,
   flags,
@@ -82,19 +87,32 @@ export default function LeadsClient({
 }) {
   const [db, setDb] = useState<DB>(initialDb);
   const [search, setSearch] = useState({
-    region: (initialDb.settings.lastSearch?.region || "india") as Region,
-    city: initialDb.settings.lastSearch?.city || "Mumbai",
+    country: initialDb.settings.lastSearch?.country || "India",
+    cityChoice: initialDb.settings.lastSearch?.city || "Mumbai",
+    customCity: "",
     category: initialDb.settings.lastSearch?.category || "restaurant",
     limit: initialDb.settings.lastSearch?.limit || 5,
   });
-  const [busySign, setBusySign] = useState<string | null>(null);
   const [busySearch, setBusySearch] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const [lastDraft, setLastDraft] = useState<{ id: string; business: string } | null>(null);
   const [filter, setFilter] = useState<"all" | Region>("all");
   const [query, setQuery] = useState("");
   const [manualOpen, setManualOpen] = useState(false);
   const [addForm, setAddForm] = useState<AddForm>(EMPTY_ADD);
+  const [busySign, setBusySign] = useState<string | null>(null);
+  const [stats, setStats] = useState<{
+    discovered: number;
+    duplicatesSkipped: number;
+    withWebsite: number;
+    withEmail: number;
+    withPhone: number;
+    enriched: number;
+    partial: boolean;
+  } | null>(null);
+  const [enriching, setEnriching] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -105,14 +123,17 @@ export default function LeadsClient({
     }
   }, []);
 
-  const cities = useMemo(() => cityNamesForRegion(search.region), [search.region]);
+  const countryList = useMemo(() => countryNames(), []);
+  const cityList = useMemo(() => citiesForCountry(search.country), [search.country]);
+  const useCustomCity = search.cityChoice === OTHER_CITY;
+  const activeCity = useCustomCity ? search.customCity.trim() : search.cityChoice;
 
   const visibleLeads = useMemo(() => {
     const q = query.trim().toLowerCase();
     return db.leads.filter((lead) => {
       if (filter !== "all" && lead.region !== filter) return false;
       if (!q) return true;
-      return `${lead.business} ${lead.category} ${lead.city} ${lead.email || ""}`.toLowerCase().includes(q);
+      return `${lead.business} ${lead.category} ${lead.city} ${lead.country || ""} ${lead.email || ""}`.toLowerCase().includes(q);
     });
   }, [db.leads, filter, query]);
 
@@ -128,21 +149,64 @@ export default function LeadsClient({
   async function runSearch(event: React.FormEvent) {
     event.preventDefault();
     if (busySearch) return;
+    if (!activeCity) {
+      setToast({ tone: "error", text: "Enter a city name." });
+      return;
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
     setBusySearch(true);
+    setProgress("Searching public map data…");
     setToast(null);
     setLastDraft(null);
+    setStats(null);
     try {
-      const res = await callAction<{ message?: string; added?: number }>({
-        type: "leads.research",
-        criteria: search,
-      });
+      const res = await callAction<{ message?: string; added?: number; stats?: typeof stats }>(
+        {
+          type: "leads.research",
+          criteria: {
+            country: search.country,
+            city: activeCity,
+            category: search.category,
+            region: regionForCountry(search.country),
+            limit: search.limit,
+          },
+        },
+        controller.signal,
+      );
       await refresh();
+      if (res.stats) setStats(res.stats);
       setToast({ tone: "ok", text: res.message || "Lead search finished." });
+
+      // Background email enrichment, without blocking the first result.
+      const leadsToEnrich = db.leads.filter((lead) => lead.website && !lead.email).map((lead) => lead.id);
+      if (leadsToEnrich.length > 0) {
+        setEnriching(true);
+        setProgress("Looking up public emails…");
+        try {
+          await callAction({ type: "leads.enrich", leadIds: leadsToEnrich }, controller.signal);
+          await refresh();
+        } catch {
+          // Enrichment is optional; ignore failures.
+        } finally {
+          setEnriching(false);
+        }
+      }
     } catch (error) {
-      setToast({ tone: "error", text: error instanceof Error ? error.message : "Lead search failed." });
+      if (controller.signal.aborted) {
+        setToast({ tone: "info", text: "Search cancelled." });
+      } else {
+        setToast({ tone: "error", text: error instanceof Error ? error.message : "Lead search failed." });
+      }
     } finally {
       setBusySearch(false);
+      setProgress(null);
+      abortRef.current = null;
     }
+  }
+
+  function cancelSearch() {
+    abortRef.current?.abort();
   }
 
   async function addLead(event: React.FormEvent) {
@@ -219,7 +283,7 @@ export default function LeadsClient({
       <PageHeading
         kicker="Lead Finder agent"
         title="Find new clients"
-        subtitle="Search public business listings in Indian and foreign cities. New leads appear here with public contact details."
+        subtitle="Search public business listings in supported countries. New leads appear here with public contact details."
         right={
           <>
             <Badge tone="blue">{counts.india} India</Badge>
@@ -251,8 +315,8 @@ export default function LeadsClient({
           <div>
             <h2 className="font-display text-lg font-medium tracking-[-0.02em]">Search public business listings</h2>
             <p className="mt-1 max-w-2xl text-xs leading-relaxed text-white/40">
-              Uses public OpenStreetMap map data. It is free. A search can take 10–30 seconds. It only adds businesses
-              that show a public website, phone or email.
+              Uses public OpenStreetMap map data. It is free. Results depend on public listings. Only businesses with a
+              public website, phone or email are added.
             </p>
           </div>
           <button type="button" onClick={() => setManualOpen((value) => !value)} className={btnGhost}>
@@ -261,34 +325,46 @@ export default function LeadsClient({
           </button>
         </div>
 
-        <form onSubmit={runSearch} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[0.8fr_1fr_1.2fr_0.6fr_auto] lg:items-end">
+        <form onSubmit={runSearch} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[1.1fr_1fr_1.4fr_0.6fr_auto] lg:items-end">
           <div>
-            <label htmlFor="lead-region" className={labelClass}>Region</label>
+            <label htmlFor="lead-country" className={labelClass}>Country</label>
             <select
-              id="lead-region"
-              value={search.region}
+              id="lead-country"
+              value={search.country}
               onChange={(event) => {
-                const region = event.target.value as Region;
-                setSearch((prev) => ({ ...prev, region, city: cityNamesForRegion(region)[0] }));
+                const country = event.target.value;
+                const firstCity = citiesForCountry(country)[0] || "";
+                setSearch((prev) => ({ ...prev, country, cityChoice: firstCity || OTHER_CITY, customCity: "" }));
               }}
               className={inputClass}
             >
-              <option value="india">India</option>
-              <option value="international">International</option>
+              {countryList.map((country) => (
+                <option key={country} value={country}>{country}</option>
+              ))}
             </select>
           </div>
           <div>
             <label htmlFor="lead-city" className={labelClass}>City</label>
             <select
               id="lead-city"
-              value={search.city}
-              onChange={(event) => setSearch((prev) => ({ ...prev, city: event.target.value }))}
+              value={search.cityChoice}
+              onChange={(event) => setSearch((prev) => ({ ...prev, cityChoice: event.target.value }))}
               className={inputClass}
             >
-              {cities.map((city) => (
+              {cityList.map((city) => (
                 <option key={city} value={city}>{city}</option>
               ))}
+              <option value={OTHER_CITY}>Other city…</option>
             </select>
+            {useCustomCity ? (
+              <input
+                value={search.customCity}
+                onChange={(event) => setSearch((prev) => ({ ...prev, customCity: event.target.value }))}
+                className={`${inputClass} mt-2`}
+                placeholder="Type any city name"
+                aria-label="Custom city"
+              />
+            ) : null}
           </div>
           <div>
             <label htmlFor="lead-category" className={labelClass}>Business type</label>
@@ -311,16 +387,61 @@ export default function LeadsClient({
               onChange={(event) => setSearch((prev) => ({ ...prev, limit: Number(event.target.value) }))}
               className={inputClass}
             >
-              {[3, 5, 8, 10].map((value) => (
+              {[3, 5, 8, 10, 15, 25].map((value) => (
                 <option key={value} value={value}>{value}</option>
               ))}
             </select>
           </div>
-          <button type="submit" disabled={busySearch} className={`${btnPrimary} w-full lg:w-auto`}>
-            {busySearch ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Search className="h-4 w-4" aria-hidden="true" />}
-            {busySearch ? "Searching…" : "Find leads"}
-          </button>
+          <div className="flex gap-2">
+            <button type="submit" disabled={busySearch} className={`${btnPrimary} w-full lg:w-auto`}>
+              {busySearch ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Search className="h-4 w-4" aria-hidden="true" />}
+              {busySearch ? "Searching…" : "Find leads"}
+            </button>
+            {busySearch ? (
+              <button type="button" onClick={cancelSearch} className={`${btnGhost} !px-3`} aria-label="Cancel search">
+                <Square className="h-4 w-4" aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
         </form>
+
+        {busySearch && progress ? (
+          <div className="mt-4 flex items-center gap-3 rounded-2xl border border-white/[0.08] bg-white/[0.02] px-4 py-3 text-xs text-white/55">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            <span>{progress}</span>
+          </div>
+        ) : null}
+
+        {stats ? (
+          <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs">
+              <div className="text-white/40">Discovered</div>
+              <div className="mt-0.5 font-semibold text-white">{stats.discovered}</div>
+            </div>
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs">
+              <div className="text-white/40">Duplicates skipped</div>
+              <div className="mt-0.5 font-semibold text-white">{stats.duplicatesSkipped}</div>
+            </div>
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs">
+              <div className="text-white/40">With website</div>
+              <div className="mt-0.5 font-semibold text-white">{stats.withWebsite}</div>
+            </div>
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs">
+              <div className="text-white/40">With email</div>
+              <div className="mt-0.5 font-semibold text-white">{stats.withEmail + (stats.enriched || 0)}</div>
+            </div>
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs">
+              <div className="text-white/40">With phone</div>
+              <div className="mt-0.5 font-semibold text-white">{stats.withPhone}</div>
+            </div>
+          </div>
+        ) : null}
+
+        {stats?.partial ? (
+          <p className="mt-3 text-[11px] text-amber/80">
+            The map service was partly unavailable. Showing the results found so far.
+          </p>
+        ) : null}
 
         {!flags.ai ? (
           <p className="mt-3 flex items-center gap-1.5 text-[11px] text-white/30">
@@ -350,10 +471,11 @@ export default function LeadsClient({
                 <input id="add-city" required value={addForm.city} onChange={(e) => setAddForm({ ...addForm, city: e.target.value })} className={inputClass} placeholder="City" />
               </div>
               <div>
-                <label htmlFor="add-region" className={labelClass}>Region</label>
-                <select id="add-region" value={addForm.region} onChange={(e) => setAddForm({ ...addForm, region: e.target.value as Region })} className={inputClass}>
-                  <option value="india">India</option>
-                  <option value="international">International</option>
+                <label htmlFor="add-country" className={labelClass}>Country</label>
+                <select id="add-country" value={addForm.country} onChange={(e) => setAddForm({ ...addForm, country: e.target.value, region: regionForCountry(e.target.value) })} className={inputClass}>
+                  {countryList.map((country) => (
+                    <option key={country} value={country}>{country}</option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -421,8 +543,8 @@ export default function LeadsClient({
           title={db.leads.length === 0 ? "No leads yet" : "No leads match this filter"}
           text={
             db.leads.length === 0
-              ? "Choose a city and business type above, then press Find leads. You can also add a lead manually."
-              : "Try another region or clear the filter."
+              ? "Choose a country, city and business type above, then press Find leads. You can also add a lead manually. If no results appear, try another category or city."
+              : "Try another region, country or clear the filter."
           }
         />
       ) : (
@@ -440,7 +562,7 @@ export default function LeadsClient({
                       </Badge>
                       <span>{lead.category}</span>
                       <span className="text-white/20">·</span>
-                      <span className="inline-flex items-center gap-1"><MapPin className="h-3 w-3" aria-hidden="true" />{lead.city}</span>
+                      <span className="inline-flex items-center gap-1"><MapPin className="h-3 w-3" aria-hidden="true" />{lead.city}{lead.country ? `, ${lead.country}` : ""}</span>
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -463,10 +585,11 @@ export default function LeadsClient({
                     <a href={`mailto:${lead.email}`} className="flex items-start gap-2 break-all text-white/60 transition hover:text-white">
                       <Mail className="mt-0.5 h-3.5 w-3.5 shrink-0 text-white/30" aria-hidden="true" />
                       {lead.email}
+                      <span className="ml-1 text-[10px] uppercase tracking-wide text-white/30">{lead.emailSource === "website" ? "found on site" : "public listing"}</span>
                     </a>
                   ) : null}
                   {lead.phone ? (
-                    <a href={`tel:${lead.phone.replace(/[^\d+]/g, "")}`} className="flex items-start gap-2 text-white/60 transition hover:text-white">
+                    <a href={`tel:${lead.phone.replace(/[^\\d+]/g, "")}`} className="flex items-start gap-2 text-white/60 transition hover:text-white">
                       <Phone className="mt-0.5 h-3.5 w-3.5 shrink-0 text-white/30" aria-hidden="true" />
                       {lead.phone}
                     </a>
@@ -518,6 +641,10 @@ export default function LeadsClient({
           })}
         </div>
       )}
+
+      {enriching ? (
+        <p className="mt-3 text-[11px] text-white/35">Looking up public emails in the background…</p>
+      ) : null}
     </div>
   );
 }

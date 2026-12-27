@@ -8,11 +8,14 @@ export type Lead = {
   category: string;
   city: string;
   country?: string;
+  countryCode?: string;
   address?: string;
   region: Region;
   website?: string;
   email?: string;
   phone?: string;
+  emailSource?: "listing" | "website";
+  score?: number;
   sourceUrl?: string;
   source: "openstreetmap" | "manual";
   status: LeadStatus;
@@ -151,10 +154,28 @@ export type Activity = {
 };
 
 export type LeadSearch = {
+  country: string;
   city: string;
   category: string;
   region: Region;
   limit: number;
+};
+
+export type LeadResearchStats = {
+  discovered: number;
+  duplicatesSkipped: number;
+  withWebsite: number;
+  withEmail: number;
+  withPhone: number;
+  enriched: number;
+  partial: boolean;
+  cancelled?: boolean;
+};
+
+export type LeadResearchResult = {
+  leads: Lead[];
+  warning?: string;
+  stats: LeadResearchStats;
 };
 
 export type DB = {
